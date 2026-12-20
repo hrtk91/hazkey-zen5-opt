@@ -50,6 +50,17 @@
 - `flash_attn=true` / `kv=q8_0`: 短文脈 CPU 推論では Zen 5 固定時に悪化のため不採用。
 - 新 `llama.cpp`（`libggml-cpu-zen4.so`）: `Q5_K_M` が `pp16=1787 t/s`、`Q4_0` が `pp16=2219 t/s` と改善（`gpt2-small-japanese-char` は `gpt-2` プリトークナイザと同一定義。移行には Swift 側の旧 KV API 追従が必要）。
 
+### 5. `zenz` モデル世代比較（実コミットログ 150 件, Zen 5 固定 + `opt + native-omp`）
+
+| モデル | 構造 / サイズ | Top-1 | Top-3 | `suggest` 平均 | p95 | `convert` 平均 |
+|---|---|---:|---:|---:|---:|---:|
+| `v3.1-small Q8_0` | 12L d=768 / 100MB | 39.3% | 74.7% | `54.5ms` | `148.8ms` | `21.2ms` |
+| `v3.2-small Q8_0` | 12L d=768 / 100MB | **48.7%** | 74.0% | `68.9ms` | `151.2ms` | `34.5ms` |
+| **`v3.2-xsmall Q8_0`（採用）** | **6L d=512 / 28MB** | **45.3%** | 70.0% | **`28.7ms`** | `87.1ms` | **`15.6ms`** |
+| `v3.2-xsmall Q5_K_M` | 6L d=512 / 20MB | 47.3% | 70.0% | `33.5ms` | **`78.1ms`** | `18.2ms` |
+
+※ `Miwa-Keita/zenz-v3.5-xsmall-gguf` は **HC4（4残差ストリーム）+ Engram + GQA + Top-1 MoE** の新アーキテクチャ（`zenz-hc4`, 56MB Q8_0）のため、`azooKey/llama.cpp` フォークへの移行が必要。
+
 ## 構成
 
 - `patches/0001-perf-zenzai-reuse-buffers-single-pass-argmax.patch` — `AzooKeyKanaKanjiConverter` (`7ka-hiira` フォーク `8b4befc`) 向けパッチ
