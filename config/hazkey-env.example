@@ -1,0 +1,9 @@
+# Hazkey CPU scheduling & OpenMP tuning (example for Ryzen AI 9 HX 370)
+# Brief spin before sleeping keeps latency low while avoiding long spin-wait
+# freezes when the CPU is saturated by other workloads.
+export OMP_WAIT_POLICY=PASSIVE
+export GOMP_SPINCOUNT=5000
+# Pin to performance cores sharing one L3 cache (adjust for your CPU via `lscpu -e`)
+export HAZKEY_CPU_AFFINITY=0-3,12-15
+# Raise cgroup CPU weight relative to normal user apps (default 100, rootless)
+export HAZKEY_CPU_WEIGHT=10000

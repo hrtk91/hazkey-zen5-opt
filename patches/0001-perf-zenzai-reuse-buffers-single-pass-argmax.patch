@@ -1,0 +1,287 @@
+From 4ba5e81c17308acbcf2d8b6d5f9872e57c2f2c42 Mon Sep 17 00:00:00 2001
+From: hrtk91 <hrtk91@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 13:15:31 +0900
+Subject: [PATCH] perf(zenzai): reuse batch/piece buffers and single-pass
+ argmax in evaluate_candidate
+
+---
+ .../Zenzai/Zenz/ZenzContext.swift             | 187 +++++++++++-------
+ 1 file changed, 113 insertions(+), 74 deletions(-)
+
+diff --git a/Sources/KanaKanjiConverterModule/ConversionAlgorithms/Zenzai/Zenz/ZenzContext.swift b/Sources/KanaKanjiConverterModule/ConversionAlgorithms/Zenzai/Zenz/ZenzContext.swift
+index 7c11420..e27832d 100644
+--- a/Sources/KanaKanjiConverterModule/ConversionAlgorithms/Zenzai/Zenz/ZenzContext.swift
++++ b/Sources/KanaKanjiConverterModule/ConversionAlgorithms/Zenzai/Zenz/ZenzContext.swift
+@@ -188,6 +188,9 @@ final class ZenzContext {
+     private var modelPath: String
+ 
+     private let n_len: Int32 = 512
++    private var batch: llama_batch
++    private var pieceBuffer: UnsafeMutablePointer<Int8>
++    private var pieceBufferCapacity: Int = 64
+ 
+     init(model: OpaquePointer, context: OpaquePointer, vocab: OpaquePointer, deviceConfig: ZenzaiDeviceConfig, modelPath: String) {
+         self.model = model
+@@ -195,9 +198,14 @@ final class ZenzContext {
+         self.vocab = vocab
+         self.currentDeviceConfig = deviceConfig
+         self.modelPath = modelPath
++        self.batch = llama_batch_init(512, 0, 1)
++        self.pieceBuffer = UnsafeMutablePointer<Int8>.allocate(capacity: 64)
++        self.pieceBuffer.initialize(repeating: 0, count: 64)
+     }
+ 
+     deinit {
++        self.pieceBuffer.deallocate()
++        llama_batch_free(batch)
+         llama_free(context)
+         llama_model_free(model)
+         llama_backend_free()
+@@ -379,8 +387,7 @@ final class ZenzContext {
+             llama_kv_cache_seq_rm(context, -1, llama_pos(prefixCacheCount), -1)
+             debug("new pos max:", llama_kv_cache_seq_pos_max(self.context, 0), "commonTokens:", commonTokens.count)
+         }
+-        var batch = llama_batch_init(512, 0, 1)
+-        defer { llama_batch_free(batch) }
++        batch.n_tokens = 0
+         let n_ctx = llama_n_ctx(context)
+         let n_kv_req = tokens.count + (Int(n_len) - tokens.count)
+         if n_kv_req > n_ctx {
+@@ -663,9 +670,14 @@ final class ZenzContext {
+             return .error
+         }
+         let n_vocab = llama_vocab_n_tokens(vocab)
+-        let is_learned_token: [(isLearned: Bool, priority: Float)] = Array(repeating: (false, 0), count: prompt_tokens.count) + candidate.data.flatMap {
+-            // priorityは文字数にする→文字数が長いほど優先される
+-            Array(repeating: ($0.metadata.contains(.isLearned), logf(getLearningPriority(data: $0))), count: self.tokenize(text: $0.word, add_bos: false).count)
++        let hasLearnedToken = candidate.data.contains { $0.metadata.contains(.isLearned) }
++        let is_learned_token: [(isLearned: Bool, priority: Float)] = if hasLearnedToken {
++            Array(repeating: (false, 0), count: prompt_tokens.count) + candidate.data.flatMap {
++                // priorityは文字数にする→文字数が長いほど優先される
++                Array(repeating: ($0.metadata.contains(.isLearned), logf(getLearningPriority(data: $0))), count: self.tokenize(text: $0.word, add_bos: false).count)
++            }
++        } else {
++            []
+         }
+ 
+         var score: Float = 0
+@@ -681,61 +693,89 @@ final class ZenzContext {
+             var probabilityRatioToMaxProb: Float
+         }
+ 
++        let vocabCount = Int(n_vocab)
++        let eosToken = llama_vocab_eos(vocab)
+         var altTokens = FixedSizeHeap<AlternativeHighProbToken>(size: requestRichCandidates ? 5 : 0)
+         for (i, token_id) in tokens.indexed().dropFirst(startOffset + 1) {
+-            // それぞれのトークンが、一つ前の予測において最も確率の高いトークンであるかをチェックする
+-            // softmaxはmaxなので、単にlogitsの中で最も大きいものを選べば良い
+-            // 一方実用的にはlog_probも得ておきたい。このため、ここでは明示的にsoftmaxも計算している
+-            struct TokenAndLogprob: Comparable {
+-                static func < (lhs: TokenAndLogprob, rhs: TokenAndLogprob) -> Bool {
+-                    lhs.logprob < rhs.logprob
+-                }
+-                var token: llama_token
+-                var logprob: Float
+-            }
++            let startIndex = (i - 1 - startOffset) * vocabCount
++            let endIndex = (i - startOffset) * vocabCount
++
++            // Track top-3 candidates in registers instead of inserting all vocab items into a heap.
++            var top0Token: llama_token = -1
++            var top0Logit: Float = -.infinity
++            var top1Token: llama_token = -1
++            var top1Logit: Float = -.infinity
++            var top2Token: llama_token = -1
++            var top2Logit: Float = -.infinity
+             var sumexp: Float = 0
+-            let startIndex = (i - 1 - startOffset) * Int(n_vocab)
+-            let endIndex = (i - startOffset) * Int(n_vocab)
+-            var tokenHeap = FixedSizeHeap<TokenAndLogprob>(size: requestRichCandidates ? 3 : 1)
+-            for index in startIndex ..< endIndex {
+-                sumexp += expf(logits[index])
++
++            let prefixLength = i - prompt_tokens.count
++            let activePersonalization = personalizationMode.flatMap { p in
++                (p.mode.alpha > 0 && prefixLength > 0) ? p : nil
+             }
+-            let logsumexp = logf(sumexp)
+ 
+-            if let (mode, baseLM, personalLM) = personalizationMode, mode.alpha > 0 {
+-                let prefix = tokens[..<i].dropFirst(prompt_tokens.count).map(Int.init)
+-                let baseProb: [Float]
+-                let personalProb: [Float]
+-                // SwiftNgramのLMは無条件の場合エラーになるため(Unigram確率はサポートしていない)
+-                if !prefix.isEmpty {
+-                    baseProb = baseLM.bulkPredict(prefix).map { logf(Float($0) + 1e-7) }
+-                    personalProb = personalLM.bulkPredict(prefix).map { logf(Float($0) + 1e-7) }
+-                } else {
+-                    baseProb = Array(repeating: 0, count: Int(n_vocab))
+-                    personalProb = baseProb
+-                }
+-                // p = probabilityBuffer / exp_sum
+-                // p' = p / p_b * p_p
+-                for (i, (lpb, lpp)) in zip(0 ..< Int(n_vocab), zip(baseProb, personalProb)) {
+-                    let logp = logits[startIndex + i] - logsumexp
+-                    let logp_ = logp + mode.alpha * (lpp - lpb) // personalized probability
+-                    tokenHeap.insertIfPossible(TokenAndLogprob(token: llama_token(i), logprob: logp_))
++            if let (mode, baseLM, personalLM) = activePersonalization {
++                let prefix = tokens[prompt_tokens.count ..< i].map(Int.init)
++                let baseProb = baseLM.bulkPredict(prefix)
++                let personalProb = personalLM.bulkPredict(prefix)
++                let alpha = mode.alpha
++                for j in 0 ..< vocabCount {
++                    let raw = logits[startIndex + j]
++                    sumexp += expf(raw)
++                    let lpb = logf(Float(baseProb[j]) + 1e-7)
++                    let lpp = logf(Float(personalProb[j]) + 1e-7)
++                    let adj = raw + alpha * (lpp - lpb)
++                    if adj > top0Logit {
++                        if requestRichCandidates {
++                            top2Token = top1Token; top2Logit = top1Logit
++                            top1Token = top0Token; top1Logit = top0Logit
++                        }
++                        top0Token = llama_token(j)
++                        top0Logit = adj
++                    } else if requestRichCandidates {
++                        if adj > top1Logit {
++                            top2Token = top1Token; top2Logit = top1Logit
++                            top1Token = llama_token(j)
++                            top1Logit = adj
++                        } else if adj > top2Logit {
++                            top2Token = llama_token(j)
++                            top2Logit = adj
++                        }
++                    }
+                 }
+             } else {
+-                // p = probabilityBuffer / exp_sum
+-                for i in startIndex ..< endIndex {
+-                    let logp = logits[i] - logsumexp
+-                    tokenHeap.insertIfPossible(TokenAndLogprob(token: llama_token(i - startIndex), logprob: logp))
++                for j in 0 ..< vocabCount {
++                    let raw = logits[startIndex + j]
++                    sumexp += expf(raw)
++                    if raw > top0Logit {
++                        if requestRichCandidates {
++                            top2Token = top1Token; top2Logit = top1Logit
++                            top1Token = top0Token; top1Logit = top0Logit
++                        }
++                        top0Token = llama_token(j)
++                        top0Logit = raw
++                    } else if requestRichCandidates {
++                        if raw > top1Logit {
++                            top2Token = top1Token; top2Logit = top1Logit
++                            top1Token = llama_token(j)
++                            top1Logit = raw
++                        } else if raw > top2Logit {
++                            top2Token = llama_token(j)
++                            top2Logit = raw
++                        }
++                    }
+                 }
+             }
+ 
+-            guard let maxItem = tokenHeap.max else {
++            let logsumexp = logf(sumexp)
++            guard top0Token >= 0 else {
+                 debug("Max Item could not be found for unknown reason")
+                 return .error
+             }
++            let maxLogprob = top0Logit - logsumexp
+             // ここで最も良い候補であったかをチェックする
+-            if maxItem.token != token_id {
+-                if maxItem.token == llama_vocab_eos(vocab) {
++            if top0Token != token_id {
++                if top0Token == eosToken {
+                     let cchars: [CChar] = tokens[..<i].reduce(into: []) {
+                         $0.append(contentsOf: token_to_piece(token: $1))
+                     }
+@@ -747,32 +787,41 @@ final class ZenzContext {
+                 } else {
+                     let actual_logp: Float = logits[startIndex + Int(token_id)] - logsumexp
+                     // 学習されたトークンであり、なおかつactual_expのある程度大きければ、学習されたトークンを優先する
+-                    let preferLearnedToken = is_learned_token[i].isLearned && actual_logp + is_learned_token[i].priority > maxItem.logprob
++                    let preferLearnedToken = hasLearnedToken && is_learned_token[i].isLearned && actual_logp + is_learned_token[i].priority > maxLogprob
+                     if !preferLearnedToken {
+                         // adding "\0"
+                         let cchars = tokens[..<i].reduce(into: []) {
+                             $0.append(contentsOf: token_to_piece(token: $1))
+-                        } + token_to_piece(token: maxItem.token)
++                        } + token_to_piece(token: top0Token)
+                         return .fixRequired(prefixConstraint: cchars.dropFirst(prompt.utf8.count).map(UInt8.init))
+                     }
+                 }
+-            } else if !tokenHeap.isEmpty {
+-                tokenHeap.removeMax()
++            } else if requestRichCandidates {
+                 let prefix = tokens[..<i].reduce(into: []) {
+                     $0.append(contentsOf: token_to_piece(token: $1))
+                 }.dropFirst(prompt.utf8.count)
++                let prefixBytes = prefix.map(UInt8.init)
+ 
+-                for item in tokenHeap.unordered {
++                if top1Token >= 0 {
+                     altTokens.insertIfPossible(
+                         AlternativeHighProbToken(
+-                            token: item.token,
+-                            constraint: prefix.map(UInt8.init) + token_to_piece(token: item.token).map(UInt8.init),
+-                            probabilityRatioToMaxProb: expf(item.logprob - maxItem.logprob)
++                            token: top1Token,
++                            constraint: prefixBytes + token_to_piece(token: top1Token).map(UInt8.init),
++                            probabilityRatioToMaxProb: expf(top1Logit - top0Logit)
++                        )
++                    )
++                }
++                if top2Token >= 0 {
++                    altTokens.insertIfPossible(
++                        AlternativeHighProbToken(
++                            token: top2Token,
++                            constraint: prefixBytes + token_to_piece(token: top2Token).map(UInt8.init),
++                            probabilityRatioToMaxProb: expf(top2Logit - top0Logit)
+                         )
+                     )
+                 }
+             }
+-            score += maxItem.logprob
++            score += maxLogprob
+         }
+         return .pass(score: score, alternativeConstraints: altTokens.unordered.sorted(by: >).map {.init(probabilityRatio: $0.probabilityRatioToMaxProb, prefixConstraint: $0.constraint)})
+     }
+@@ -812,25 +861,15 @@ final class ZenzContext {
+ 
+     /// - note: The result does not contain null-terminator
+     private func token_to_piece(token: llama_token) -> [CChar] {
+-        let result = UnsafeMutablePointer<Int8>.allocate(capacity: 8)
+-        result.initialize(repeating: Int8(0), count: 8)
+-        defer {
+-            result.deallocate()
+-        }
+-        let nTokens = llama_token_to_piece(vocab, token, result, 8, 0, false)
+-
++        var nTokens = llama_token_to_piece(vocab, token, pieceBuffer, Int32(pieceBufferCapacity), 0, false)
+         if nTokens < 0 {
+-            let newResult = UnsafeMutablePointer<Int8>.allocate(capacity: Int(-nTokens))
+-            newResult.initialize(repeating: Int8(0), count: Int(-nTokens))
+-            defer {
+-                newResult.deallocate()
+-            }
+-            let nNewTokens = llama_token_to_piece(vocab, token, newResult, Int32(-nTokens), 0, false)
+-            let bufferPointer: UnsafeBufferPointer<Int8> = UnsafeBufferPointer(start: newResult, count: Int(nNewTokens))
+-            return Array(bufferPointer)
+-        } else {
+-            let bufferPointer: UnsafeBufferPointer<Int8> = UnsafeBufferPointer(start: result, count: Int(nTokens))
+-            return Array(bufferPointer)
+-        }
++            let required = Int(-nTokens)
++            pieceBuffer.deallocate()
++            pieceBufferCapacity = max(required, pieceBufferCapacity * 2)
++            pieceBuffer = UnsafeMutablePointer<Int8>.allocate(capacity: pieceBufferCapacity)
++            nTokens = llama_token_to_piece(vocab, token, pieceBuffer, Int32(pieceBufferCapacity), 0, false)
++        }
++        guard nTokens > 0 else { return [] }
++        return Array(UnsafeBufferPointer(start: pieceBuffer, count: Int(nTokens)))
+     }
+ }
+-- 
+2.56.1
+
