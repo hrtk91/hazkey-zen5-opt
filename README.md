@@ -57,9 +57,12 @@
 | `v3.1-small Q8_0` | 12L d=768 / 100MB | 39.3% | 74.7% | `54.5ms` | `148.8ms` | `21.2ms` |
 | `v3.2-small Q8_0` | 12L d=768 / 100MB | **48.7%** | 74.0% | `68.9ms` | `151.2ms` | `34.5ms` |
 | **`v3.2-xsmall Q8_0`（採用）** | **6L d=512 / 28MB** | **45.3%** | 70.0% | **`28.7ms`** | `87.1ms` | **`15.6ms`** |
-| `v3.2-xsmall Q5_K_M` | 6L d=512 / 20MB | 47.3% | 70.0% | `33.5ms` | **`78.1ms`** | `18.2ms` |
+| `v3.2-xsmall Q5_K_M` | 6L d=512 / 20MB | 47.3% | 70.0% | `33.5ms` | `78.1ms` | `18.2ms` |
+| **`v3.5-xsmall Q8_0`（最終採用）** | **HC4+Engram+GQA+MoE / 56MB** | **45.3%** | **72.7%** | **`11.1ms`** | **`32.5ms`** | **`6.0ms`** |
 
-※ `Miwa-Keita/zenz-v3.5-xsmall-gguf` は **HC4（4残差ストリーム）+ Engram + GQA + Top-1 MoE** の新アーキテクチャ（`zenz-hc4`, 56MB Q8_0）のため、`azooKey/llama.cpp` フォークへの移行が必要。
+- **`zenz-v3.5-xsmall`** は `azooKey/llama.cpp` の `feat/zenz-hc4-gguf` ブランチ（`native-omp`）を Swift 無改造で `.so` 差し替えすることで動作。
+- `llama-bench` 単体（Zen 5 固定 + `PASSIVE+spin5k`）では `v3.2-xsmall` 比 **4〜6 倍速**（`pp16: 17,230 t/s` / `tg10: 3,545 t/s`）。
+- 当初（`v3.1-small Q5_K_M` + `icelake-omp`, `sug ~61ms`）から **E2E `suggest` 約 5.5 倍速・Top-1 +6.0%**。
 
 ## 構成
 
